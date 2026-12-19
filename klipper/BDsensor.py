@@ -43,6 +43,33 @@ CMD_READ_ENDSTOP = 1033
 
 PROBE_TIMEOUT = 10.0  # seconds to wait for a probe result during rapid_scan
 
+# Sensor read validity thresholds (in mm, as returned by BD_Sensor_Read)
+BD_DATA_ERROR_VALUE = 10.24   # value reported by the MCU/firmware on read errors
+BD_MAX_VALID_DISTANCE = 3.8   # values above this are considered out of range
+
+DEFAULT_SENSOR_READ_RETRIES = 5      # retries for a single BD_Sensor_Read()
+DEFAULT_SENSOR_RETRY_DELAY = 0.02    # seconds between individual read retries
+DEFAULT_SAMPLE_READ_RETRIES = 3      # retries for one probe sample (_probe)
+DEFAULT_RAPID_SCAN_RETRIES = 2       # retries for a complete rapid scan
+
+
+try:
+    from gcode import CommandError as _CommandError
+except ImportError:
+    # Allows importing this module outside of Klipper (e.g. unit tests).
+    _CommandError = Exception
+
+
+class BDSensorReadError(_CommandError):
+    """Raised when the BDsensor returns an invalid reading after all retries.
+
+    Subclasses gcode.CommandError (= printer.command_error) so that callers in
+    the gcode/homing thread handle it as a normal command error.  The rapid
+    scan reactor callback (scan_sample_event) catches it explicitly and never
+    lets it escape into the reactor (that would shut the printer down).
+    """
+    pass
+
 # Calculate a move's accel_t, cruise_t, and cruise_v
 def calc_move_time(dist, speed, accel):
     axis_r = 1.
@@ -137,6 +164,7 @@ class BDPrinterProbe:
         self.rapid_scan = False
         self._rapid_scan_pts = None     # probe_points cache for rapid_scan
         self._rapid_scan_offsets = None # (x_off, y_off) cache for rapid_scan
+        self._rapid_scan_error = None   # latched BDSensorReadError in rapid scan
         self.last_state = False
         self.last_z_result = 0.
         self.homing_speed_tmp = 0
@@ -205,6 +233,7 @@ class BDPrinterProbe:
 
     def start_probe_session(self, gcmd):
         self._probe_times=[]
+        self._rapid_scan_error = None
         self.mcu_probe.current_probe_cmd = gcmd.get_command()
         #self.gcode.respond_info("start_probe_session probe session cmd: %s" % self.mcu_probe.current_probe_cmd)
         if "BED_MESH_CALIBRATE" in gcmd.get_command():
@@ -266,11 +295,22 @@ class BDPrinterProbe:
         toolhead.get_last_move_time()
         if self.rapid_scan == True:
             pull_timeout = 0
-            while len(self.mcu_probe.results) < len(self.probe_points) and pull_timeout < PROBE_TIMEOUT:
+            while (len(self.mcu_probe.results) < len(self.probe_points)
+                   and self._rapid_scan_error is None
+                   and pull_timeout < PROBE_TIMEOUT):
                 toolhead.dwell(0.1)
                 pull_timeout += 0.1
+            if self._rapid_scan_error is not None:
+                # A sample failed during the rapid scan; the scan is aborted.
+                # Raise in the gcode thread (not from the reactor) so the
+                # caller can retry the whole scan.
+                err = self._rapid_scan_error
+                self._rapid_scan_error = None
+                self.mcu_probe.results = []
+                raise err
             if pull_timeout >= PROBE_TIMEOUT:
-                self.printer.command_error("Probe pull timeout reached")
+                raise self.printer.command_error(
+                    "Probe pull timeout reached")
         res = self.mcu_probe.results
         self.mcu_probe.results = []
         return res
@@ -280,6 +320,7 @@ class BDPrinterProbe:
             self._probe_state_error()
         self.mcu_probe.results = []
         self.multi_probe_pending = False
+        self._rapid_scan_error = None
         if self.rapid_scan:
             self.reactor.update_timer(self.bd_sample_timer, self.reactor.NEVER)
             self.rapid_scan = False
@@ -356,6 +397,7 @@ class BDPrinterProbe:
     def multi_probe_end(self):
         if self.multi_probe_pending:
             self.multi_probe_pending = False
+            self._rapid_scan_error = None
             if self.rapid_scan:
                 self.reactor.update_timer(self.bd_sample_timer,
                                           self.reactor.NEVER)
@@ -410,6 +452,33 @@ class BDPrinterProbe:
                            % (epos.bed_x, epos.bed_y, epos.bed_z))
         return epos
 
+    def _read_probe_distance(self, samples=3):
+        """Average `samples` distance readings for a stationary probe.
+
+        Each sample is read with BD_Sensor_Read(2), which already performs the
+        low-level retries.  If a sample is still invalid a BDSensorReadError
+        is raised; since the toolhead is stationary we retry the whole sample
+        up to sample_read_retries times before giving up.  On final failure a
+        printer.command_error is raised (we are in the gcode thread here).
+        """
+        sample_retries = self.mcu_probe.sample_read_retries
+        delay = self.mcu_probe.sensor_retry_delay
+        for attempt in range(sample_retries + 1):
+            try:
+                total = 0.
+                for _ in range(samples):
+                    total += self.mcu_probe.BD_Sensor_Read(2)
+                return total / samples
+            except BDSensorReadError as e:
+                if attempt >= sample_retries:
+                    raise self.printer.command_error(str(e))
+                if self.console_verbosity > 0:
+                    self.gcode.respond_info(
+                        "%s (retry %d/%d)" % (str(e), attempt + 1,
+                                              sample_retries))
+                if delay > 0.:
+                    self.reactor.pause(self.reactor.monotonic() + delay)
+
     def _probe(self, speed):
         self.mcu_probe.homing = 0
         if self.mcu_probe.has_external_endstop:
@@ -433,10 +502,7 @@ class BDPrinterProbe:
         # self.mcu_probe.adjust_probe()
         toolhead.wait_moves()
         toolhead.dwell(0.1)
-        b_value = self.mcu_probe.BD_Sensor_Read(2)
-        b_value = b_value+self.mcu_probe.BD_Sensor_Read(2)
-        b_value = b_value+self.mcu_probe.BD_Sensor_Read(2)
-        b_value = b_value/3
+        b_value = self._read_probe_distance()
         pos_new = toolhead.get_position()
         # Add back one z_offset so the probe result is consistent with the
         # homing reference (z_offset is applied exactly once, at homing).
@@ -492,7 +558,21 @@ class BDPrinterProbe:
                 est_print_time = toolhead.mcu.estimated_print_time(systime)
                 if est_print_time>=pos_time:
                     pos = self._lookup_toolhead_pos(pos_time)
-                    intd = self.mcu_probe.BD_Sensor_Read(0)
+                    try:
+                        intd = self.mcu_probe.BD_Sensor_Read(0)
+                    except BDSensorReadError as e:
+                        # Never let a sensor error escape into the reactor
+                        # (that would trigger "Unhandled exception during
+                        # run" and shut the printer down).  Latch the error
+                        # and stop sampling; a rapid scan cannot be patched
+                        # up sample-by-sample because the toolhead has
+                        # already moved past this point, so the enclosing
+                        # command restarts the whole scan (or raises).
+                        self._rapid_scan_error = e
+                        self._probe_times = []
+                        self.reactor.update_timer(self.bd_sample_timer,
+                                                  self.reactor.NEVER)
+                        return self.reactor.NEVER
                     # Add back one z_offset (see _probe / issue #263)
                     pos[2] = pos[2] - intd + self.mcu_probe.endstop_bdsensor_offset \
                         + self.z_offset
@@ -844,6 +924,15 @@ class BDsensorEndstopWrapper:
         self.stow_on_each_sample = config.getboolean(
             'deactivate_on_each_sample', True)
         self.no_stop_probe = config.get('no_stop_probe', None)
+        # Retry behaviour for invalid sensor readings (see BD_Sensor_Read)
+        self.sensor_read_retries = config.getint(
+            'sensor_read_retries', DEFAULT_SENSOR_READ_RETRIES, minval=0)
+        self.sensor_retry_delay = config.getfloat(
+            'sensor_retry_delay', DEFAULT_SENSOR_RETRY_DELAY, minval=0.)
+        self.sample_read_retries = config.getint(
+            'sample_read_retries', DEFAULT_SAMPLE_READ_RETRIES, minval=0)
+        self.rapid_scan_retries = config.getint(
+            'rapid_scan_retries', DEFAULT_RAPID_SCAN_RETRIES, minval=0)
         self.collision_homing = config.getint('collision_homing', 0)
         self.collision_calibrate = config.getint('collision_calibrate', 0)
         self.rt_sample_time = config.getint('rt_sample_time', 0)#ms
@@ -1108,37 +1197,69 @@ class BDsensorEndstopWrapper:
         # self.gcode_que=gcmd
         self.process_M102(gcmd)
 
-    def BD_Sensor_Read(self, fore_r):
+    def _bd_is_invalid(self, fore_r, bd_value):
+        """Return True if the reading is a data error / out of range.
+
+        Mirrors the original validity rules per reading type:
+          fore_r 0 (rapid scan): data error (>= 10.24) or out of range (> 3.8)
+          fore_r 1 (user-facing distance): data error only
+          fore_r 2 (probe sample): data error only
+        """
+        if bd_value >= BD_DATA_ERROR_VALUE:
+            return True
+        if fore_r == 0 and bd_value > BD_MAX_VALID_DISTANCE:
+            return True
+        return False
+
+    def _bd_read_once(self, fore_r):
+        """Perform the actual I2C read (with the original single re-read)."""
         if fore_r > 0:
             self.I2C_BD_send(CMD_DISTANCE_MODE)  #     prepare to read distance data
         intr = self.I2C_BD_send(CMD_READ_DATA, 1) # read data
         if intr >= DATA_ERROR:
             intr = self.I2C_BD_send(CMD_READ_DATA, 1)
-        self.bd_value = intr / 100.00
-        if fore_r == 0:
-            if self.bd_value >= 10.24:
-                self.gcode._respond_error("Bed Distance Sensor "
-                                                 "data error0:%.2f"
-                                                 % self.bd_value)
-                raise self.printer.command_error("Bed Distance Sensor "
-                                                 "data error0:%.2f"
-                                                 % self.bd_value)
-            elif self.bd_value > 3.8:
-                self.gcode._respond_error("Bed Distance Sensor, "
-                                                 "out of range.:%.2f "
-                                                 % self.bd_value)
-                raise self.printer.command_error("Bed Distance Sensor, "
-                                                 "out of range.:%.2f "
-                                                 % self.bd_value)
-        elif fore_r == 2:
-            if self.bd_value >= 10.24:
-                self.gcode._respond_error("Bed Distance Sensor "
-                                                 "data error2:%.2f"
-                                                 % self.bd_value)
-                raise self.printer.command_error("Bed Distance Sensor "
-                                                 "data error2:%.2f"
-                                                 % self.bd_value)
+        return intr / 100.00
 
+    def BD_Sensor_Read(self, fore_r):
+        """Read the sensor distance in mm (plus z_offset).
+
+        fore_r selects the kind of reading:
+          0 - rapid scan sample (called from the scan_sample_event reactor
+              callback).  The toolhead is moving, so the sample is bound to
+              the recorded print-time position; a delayed retry would sample
+              a different XY point.  Only the immediate re-read inside
+              _bd_read_once() is performed.  On failure a BDSensorReadError
+              is raised - callers must catch it (raising a
+              printer.command_error from this callback would propagate into
+              the reactor and shut the printer down).
+          1 - user-facing BDSENSOR_DISTANCE read.  The toolhead is stationary
+              so invalid readings are retried with a small delay.
+          2 - probe sample (_probe, = stationary toolhead).  Same retry
+              behaviour as fore_r==1, and an eventual failure raises
+              BDSensorReadError so the caller can retry the sample.
+        Invalid means: data error (10.24) or out of range (> 3.8mm).
+        """
+        last_value = BD_DATA_ERROR_VALUE
+        retries = self.sensor_read_retries if fore_r in (1, 2) else 0
+        for attempt in range(retries + 1):
+            last_value = self._bd_read_once(fore_r)
+            if not self._bd_is_invalid(fore_r, last_value):
+                self.bd_value = last_value
+                return self.bd_value + self.z_offset
+            if attempt < retries:
+                if self.sensor_retry_delay > 0.:
+                    self.reactor.pause(
+                        self.reactor.monotonic() + self.sensor_retry_delay)
+        # All retries exhausted - the reading is still invalid.
+        self.bd_value = last_value
+        if fore_r == 0:
+            raise BDSensorReadError(
+                "Bed Distance Sensor data error0:%.2f" % last_value)
+        elif fore_r == 2:
+            raise BDSensorReadError(
+                "Bed Distance Sensor data error2:%.2f" % last_value)
+        # fore_r == 1: user-facing BDSENSOR_DISTANCE - keep historical
+        # behaviour of returning the value for display instead of raising.
         return self.bd_value + self.z_offset
 
     def BD_version(self, gcmd,r_lenght=20):
@@ -1818,7 +1939,54 @@ class BDsensorEndstopWrapper:
         return self.position_endstop
 
 
+def _wrap_start_probe_with_retry(printer, bd_probe):
+    """Wrap probe.ProbePointsHelper.start_probe() so a rapid scan that fails
+    due to a BDsensor read error is retried as a whole (up to
+    rapid_scan_retries times).
+
+    An individual rapid-scan sample cannot be retried on its own: the sample
+    is tied to a print-time position and the toolhead has already moved past
+    that point by the time the error is known (and bed_mesh/QGL/z_tilt map
+    results to probe points by index, so a missing sample would corrupt the
+    mesh).  Restarting the whole probe loop is the only correct recovery.
+    """
+    orig_start_probe = probe.ProbePointsHelper.start_probe
+    if getattr(orig_start_probe, '_bd_retry_wrapped', False):
+        return
+    max_retries = bd_probe.mcu_probe.rapid_scan_retries
+    def start_probe_with_retry(self, gcmd):
+        attempt = 0
+        while True:
+            try:
+                return orig_start_probe(self, gcmd)
+            except BDSensorReadError as e:
+                # Only retry rapid scans; stationary probes already retried
+                # the individual sample in _read_probe_distance().  rapid_scan
+                # is set inside start_probe_session() (which runs before the
+                # failing sample read), so it is still True here.
+                if not getattr(bd_probe, 'rapid_scan', False) \
+                        or attempt >= max_retries:
+                    raise gcmd.error(str(e))
+                attempt += 1
+                gcmd.respond_info(
+                    "%s - retrying rapid scan (%d/%d)" % (str(e), attempt,
+                                                          max_retries))
+                # Tear down the aborted probe session so start_probe can
+                # create a fresh one.
+                try:
+                    if bd_probe.multi_probe_pending:
+                        bd_probe.end_probe_session()
+                except Exception:
+                    bd_probe.rapid_scan = False
+                    bd_probe.multi_probe_pending = False
+    start_probe_with_retry._bd_retry_wrapped = True
+    probe.ProbePointsHelper.start_probe = start_probe_with_retry
+
+
 def load_config(config):
+    printer = config.get_printer()
     bdl = BDsensorEndstopWrapper(config)
-    config.get_printer().add_object('probe', BDPrinterProbe(config, bdl))
+    bd_probe = BDPrinterProbe(config, bdl)
+    printer.add_object('probe', bd_probe)
+    _wrap_start_probe_with_retry(printer, bd_probe)
     return bdl
