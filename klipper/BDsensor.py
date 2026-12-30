@@ -114,10 +114,18 @@ class BDPrinterProbe:
             zconfig = config.getsection('stepper_z')
             self.z_position = zconfig.getfloat('position_min', 0.,
                                                note_valid=False)
+            homing_speed = zconfig.getfloat('homing_speed', 5.,
+                                            note_valid=False)
+            self.z_second_homing_speed = zconfig.getfloat(
+                'second_homing_speed', homing_speed / 2., note_valid=False)
+            self.z_homing_retract_dist = zconfig.getfloat(
+                'homing_retract_dist', 5., note_valid=False)
         else:
             pconfig = config.getsection('printer')
             self.z_position = pconfig.getfloat('minimum_z_position', 0.,
                                                note_valid=False)
+            self.z_second_homing_speed = self.speed
+            self.z_homing_retract_dist = 5.
         # Multi-sample support (for improved accuracy)
         self.sample_count = config.getint('samples', 1, minval=1)
         self.sample_retract_dist = config.getfloat('sample_retract_dist', 5.,
@@ -173,8 +181,6 @@ class BDPrinterProbe:
 
     def start_probe_session(self, gcmd):   
         self._probe_times=[]
-        self.mcu_probe.current_probe_cmd = gcmd.get_command()
-        #self.gcode.respond_info("start_probe_session probe session cmd: %s" % self.mcu_probe.current_probe_cmd)
         if "BED_MESH_CALIBRATE" in gcmd.get_command():
             try:
                 if self.mcu_probe.no_stop_probe is not None:
@@ -185,6 +191,10 @@ class BDPrinterProbe:
                 raise gcmd.error("%s" % str(e))
         if self.multi_probe_pending:
             self._probe_state_error()
+        # Klipper homes Z through a probe session whose command is "G28". Only
+        # that session may use nozzle collision sensing and set the Z position.
+        # Older Klipper homes via the home_rails events instead (see below).
+        self.mcu_probe.homing = 1 if gcmd.get_command() == "G28" else 0
         self.mcu_probe.multi_probe_begin()
         self.multi_probe_pending = True
         self.mcu_probe.results = []
@@ -235,13 +245,11 @@ class BDPrinterProbe:
 
     def _handle_homing_move_begin(self, hmove):
         if self.mcu_probe in hmove.get_mcu_endstops():
-            self.mcu_probe.homing = 1
             self.mcu_probe.probe_prepare(hmove)
 
     def _handle_homing_move_end(self, hmove):
         if self.mcu_probe in hmove.get_mcu_endstops():
             self.mcu_probe.probe_finish(hmove)
-            # homing = 0 is already handled in multi_probe_end()
 
     def _handle_home_rails_begin(self, homing_state, rails):
         endstops = [es for rail in rails for es, name in rail.get_endstops()]
@@ -267,6 +275,13 @@ class BDPrinterProbe:
             
 
     def _handle_command_error(self):
+        # The nozzle position is unknown after a failed move, so don't let
+        # multi_probe_end() adjust Z, and drop any calibration or scan state.
+        self.mcu_probe.homing = 0
+        self.mcu_probe.collision_calibrating = 0
+        if self.rapid_scan:
+            self.rapid_scan = False
+            self.reactor.update_timer(self.bd_sample_timer, self.reactor.NEVER)
         try:
             self.multi_probe_end()
         except:
@@ -325,7 +340,6 @@ class BDPrinterProbe:
         return epos
 
     def _probe(self, speed):
-        self.mcu_probe.homing = 0
         if self.mcu_probe.endstop_pin_num != self.mcu_probe.sda_pin_num:
             return self._probe_external_endstop(speed)
         toolhead = self.printer.lookup_object('toolhead')
@@ -437,6 +451,11 @@ class BDPrinterProbe:
             toolhead.register_lookahead_callback(self._scan_lookahead_cb)
             return
         speed = gcmd.get_float("PROBE_SPEED", self.speed, above=0.)
+        if (self.mcu_probe.homing == 1 and self.mcu_probe.collision_homing == 1
+                and self.z_homing_retract_dist == 0):
+            # Klipper no longer sends home_rails_begin when homing with a probe
+            speed = self.z_second_homing_speed
+            self.gcode.respond_info("Homing_speed at %.3f" % speed)
         lift_speed = self.get_lift_speed(gcmd)
 
         sample_count = gcmd.get_int("SAMPLES", self.sample_count, minval=1)
@@ -1509,12 +1528,6 @@ class BDsensorEndstopWrapper:
     def multi_probe_end(self):
         self.toolhead = self.printer.lookup_object('toolhead')
         homepos = self.toolhead.get_position() 
-        current_cmd = getattr(self, 'current_probe_cmd', '')
-        is_homing = 'G28' in current_cmd or current_cmd == ''
-        if 'G28' not in current_cmd:
-            self.homing = 0
-        self.gcode.respond_info("multi_probe_end from: %s" % current_cmd)
-
         if self.endstop_pin_num == self.sda_pin_num:   
             if self.switch_mode == 1 \
                and self.homing == 1 \
